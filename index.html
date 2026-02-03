@@ -1,0 +1,185 @@
+import os
+import json
+import uvicorn
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.responses import HTMLResponse
+from fastapi.middleware.cors import CORSMiddleware
+from google import genai
+from google.genai import types
+
+app = FastAPI()
+
+# GANTI DENGAN API KEY ANDA
+GOOGLE_API_KEY = "YOUR_API_KEY_HERE"
+client = genai.Client(api_key=GOOGLE_API_KEY)
+
+@app.post("/api/generate")
+async def generate_video(
+    prompt: str = Form(...),
+    aspect_ratio: str = Form(...),
+    resolution: str = Form(...),
+    enable_audio: str = Form(...),
+    image: UploadFile = File(None)
+):
+    try:
+        # Handle JSON or String Prompt
+        try:
+            prompt_data = json.loads(prompt)
+            final_prompt = prompt_data.get("prompt", prompt)
+        except json.JSONDecodeError:
+            final_prompt = prompt
+
+        # Handle Image
+        image_input = None
+        if image:
+            content = await image.read()
+            image_input = types.Part.from_bytes(data=content, mime_type=image.content_type)
+
+        # Veo 3.1 Model Call
+        operation = client.models.generate_videos(
+            model="veo-3.1-generate-001",
+            prompt=final_prompt,
+            config=types.GenerateVideosConfig(
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                include_audio=(enable_audio == "true"),
+                input_image=image_input
+            ),
+        )
+
+        while not operation.done:
+            import time
+            time.sleep(1)
+            
+        result = operation.result()
+        return {"video_url": result.generated_videos[0].video_uri}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_ui():
+    return """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>VEO 3 Video Generator</title>
+        <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+        <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+        <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+        <script src="https://cdn.tailwindcss.com"></script>
+        <style>
+            body { background: #0f172a; color: #e2e8f0; font-family: sans-serif; }
+            .glass { background: rgba(30, 41, 59, 0.7); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.1); }
+        </style>
+    </head>
+    <body>
+        <div id="root"></div>
+        <script type="text/babel">
+            const { useState } = React;
+
+            function App() {
+                const [prompt, setPrompt] = useState('');
+                const [image, setImage] = useState(null);
+                const [preview, setPreview] = useState(null);
+                const [config, setConfig] = useState({ ratio: '16:9', res: '720p', sound: true });
+                const [videoUrl, setVideoUrl] = useState('');
+                const [loading, setLoading] = useState(false);
+
+                const handleFile = (e) => {
+                    const file = e.target.files[0];
+                    if (file) {
+                        setImage(file);
+                        setPreview(URL.createObjectURL(file));
+                    }
+                };
+
+                const generate = async () => {
+                    setLoading(true);
+                    const fd = new FormData();
+                    fd.append('prompt', prompt);
+                    fd.append('aspect_ratio', config.ratio);
+                    fd.append('resolution', config.res);
+                    fd.append('enable_audio', config.sound);
+                    if (image) fd.append('image', image);
+
+                    try {
+                        const res = await fetch('/api/generate', { method: 'POST', body: fd });
+                        const data = await res.json();
+                        setVideoUrl(data.video_url);
+                    } catch (e) { alert("Error: " + e.message); }
+                    setLoading(false);
+                };
+
+                return (
+                    <div className="max-w-6xl mx-auto p-6">
+                        <header className="flex items-center gap-4 mb-10">
+                            <div className="h-10 w-10 bg-blue-600 rounded-lg flex items-center justify-center font-bold">V3</div>
+                            <h1 className="text-2xl font-bold uppercase tracking-widest">Veo 3 Generator</h1>
+                        </header>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                            <div className="glass p-6 rounded-2xl space-y-6">
+                                <div>
+                                    <label className="block text-xs font-bold text-blue-400 mb-2">PROMPT (STRING OR JSON)</label>
+                                    <textarea 
+                                        className="w-full bg-slate-900 rounded-xl p-4 h-40 border border-slate-700 focus:border-blue-500 outline-none"
+                                        placeholder='Enter prompt or {"prompt": "...", "motion": 5}'
+                                        onChange={(e) => setPrompt(e.target.value)}
+                                    />
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-4">
+                                    <select className="bg-slate-900 p-3 rounded-lg border border-slate-700" onChange={e => setConfig({...config, ratio: e.target.value})}>
+                                        <option value="16:9">16:9 Widescreen</option>
+                                        <option value="9:16">9:16 Vertical</option>
+                                    </select>
+                                    <select className="bg-slate-900 p-3 rounded-lg border border-slate-700" onChange={e => setConfig({...config, res: e.target.value})}>
+                                        <option value="720p">720p</option>
+                                        <option value="1080p">1080p</option>
+                                    </select>
+                                </div>
+
+                                <div className="flex items-center justify-between bg-slate-900 p-3 rounded-lg border border-slate-700">
+                                    <span className="text-sm">Generate Audio</span>
+                                    <input type="checkbox" checked={config.sound} onChange={e => setConfig({...config, sound: e.target.checked})} className="w-5 h-5 accent-blue-500" />
+                                </div>
+
+                                <div className="border-2 border-dashed border-slate-700 p-4 rounded-xl text-center">
+                                    <input type="file" id="img" className="hidden" onChange={handleFile} />
+                                    <label htmlFor="img" className="cursor-pointer text-sm text-slate-400">
+                                        {preview ? <img src={preview} className="mx-auto h-32 rounded-lg border border-blue-500"/> : "Click to upload reference image"}
+                                    </label>
+                                </div>
+
+                                <button onClick={generate} disabled={loading} className="w-full bg-blue-600 hover:bg-blue-500 py-4 rounded-xl font-bold transition-all disabled:opacity-50">
+                                    {loading ? "GENERATING VIDEO..." : "GENERATE"}
+                                </button>
+                            </div>
+
+                            <div className="glass rounded-2xl p-6 flex flex-col items-center justify-center min-h-[400px]">
+                                {videoUrl ? (
+                                    <div className="w-full space-y-4 text-center">
+                                        <video src={videoUrl} controls className="w-full rounded-xl shadow-2xl" />
+                                        <a href={videoUrl} download className="inline-block bg-green-600 px-8 py-2 rounded-full font-bold">Download MP4</a>
+                                    </div>
+                                ) : (
+                                    <p className="text-slate-500 italic">{loading ? "Magic is happening..." : "Result will appear here"}</p>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                );
+            }
+
+            const root = ReactDOM.createRoot(document.getElementById('root'));
+            root.render(<App />);
+        </script>
+    </body>
+    </html>
+    """
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+
